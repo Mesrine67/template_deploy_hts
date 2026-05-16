@@ -1,0 +1,1014 @@
+name: Deploy to hebergtonserv.com
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-hts-main
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Prepare deployment info
+        id: info
+        run: |
+          set -euo pipefail
+
+          COMMIT_TITLE="$(git log -1 --pretty=%s)"
+          COMMIT_DESC="$(git log -1 --pretty=%b)"
+          SHORT_SHA="$(git rev-parse --short HEAD)"
+          FULL_SHA="$(git rev-parse HEAD)"
+          AUTHOR_NAME="$(git log -1 --pretty=%an)"
+          AUTHOR_EMAIL="$(git log -1 --pretty=%ae)"
+          BRANCH_NAME="${GITHUB_REF_NAME}"
+
+          {
+            echo "commit_title<<EOF"
+            echo "$COMMIT_TITLE"
+            echo "EOF"
+
+            echo "commit_desc<<EOF"
+            echo "$COMMIT_DESC"
+            echo "EOF"
+
+            echo "short_sha=$SHORT_SHA"
+            echo "full_sha=$FULL_SHA"
+            echo "author_name=$AUTHOR_NAME"
+            echo "author_email=$AUTHOR_EMAIL"
+            echo "branch_name=$BRANCH_NAME"
+          } >> "$GITHUB_OUTPUT"
+
+      # ── Fix 1 : source unique des patterns d'exclusion ──────────────────────
+      # On écrit EXCLUDE_PATTERNS dans un fichier Python partagé,
+      # lu à la fois par le bloc Bash (via python3) et par le bloc Python inline.
+      - name: Write shared exclude patterns
+        run: |
+          set -euo pipefail
+
+          cat > "$RUNNER_TEMP/exclude_patterns.py" <<'PY'
+          import re
+
+          # Source unique des règles d'exclusion.
+          # Toute modification ici s'applique automatiquement
+          # au plan Bash ET à l'analyse Python.
+          EXCLUDE_PATTERNS = [
+              r"^\.git($|/)",
+              r"^\.github($|/)",
+              r"^\.vscode($|/)",
+              r"^resources/\[assets\]($|/)",
+              r"^\.env$",
+              r"^alpine($|/)",
+              r"^backups($|/)",
+              r"^logs($|/)",
+              r"^cache($|/)",
+              r"^db($|/)",
+              r"^txData($|/)",
+              r"^node_modules($|/)",
+              r".*\.log$",
+          ]
+
+          def should_exclude(path):
+              return any(re.match(p, path) for p in EXCLUDE_PATTERNS)
+          PY
+
+      - name: Create Discord notifier
+        run: |
+          set -euo pipefail
+
+          cat > "$RUNNER_TEMP/discord_notify.py" <<'PY'
+          import json
+          import os
+          import sys
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          from datetime import datetime, timezone
+
+          API_ENDPOINT = "https://discord.com/api/v10"
+
+          def cut(value, limit, fallback="Aucune"):
+              value = fallback if value is None or value == "" else str(value)
+              return value if len(value) <= limit else value[:limit - 3] + "..."
+
+          def normalize_webhook_url(raw):
+              raw = (raw or "").strip().strip("'\"<> ")
+
+              if not raw:
+                  return ""
+
+              query = {}
+
+              if raw.startswith(("http://", "https://")):
+                  parsed = urllib.parse.urlparse(raw)
+                  raw_path = parsed.path.strip("/")
+                  query = dict(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
+                  parts = [p for p in raw_path.split("/") if p]
+              else:
+                  if "?" in raw:
+                      raw_path, raw_query = raw.split("?", 1)
+                      query = dict(urllib.parse.parse_qsl(raw_query, keep_blank_values=True))
+                  else:
+                      raw_path = raw
+
+                  raw_path = raw_path.strip("/")
+                  parts = [p for p in raw_path.split("/") if p]
+
+              # Formats acceptés :
+              # - https://canary.discord.com/api/webhooks/ID/TOKEN
+              # - https://discord.com/api/webhooks/ID/TOKEN
+              # - https://discord.com/api/v10/webhooks/ID/TOKEN
+              # - ID/TOKEN
+              # - webhooks/ID/TOKEN
+              # - api/webhooks/ID/TOKEN
+              # - api/v10/webhooks/ID/TOKEN
+              #
+              # Si /github ou /slack est présent par erreur, on le retire.
+              while parts and parts[-1].lower() in ("github", "slack"):
+                  parts.pop()
+
+              if "webhooks" in parts:
+                  idx = parts.index("webhooks")
+                  if len(parts) <= idx + 2:
+                      raise ValueError("Discord webhook URL invalide: ID ou TOKEN manquant.")
+                  webhook_id = parts[idx + 1]
+                  webhook_token = parts[idx + 2]
+              elif len(parts) >= 2:
+                  webhook_id = parts[0]
+                  webhook_token = parts[1]
+              else:
+                  raise ValueError("Discord webhook URL invalide. Formats acceptés: URL complète ou WEBHOOK_ID/WEBHOOK_TOKEN.")
+
+              webhook_id = urllib.parse.quote(webhook_id, safe="")
+              webhook_token = urllib.parse.quote(webhook_token, safe="._-")
+
+              query["wait"] = "true"
+              query["with_components"] = "true"
+
+              return f"{API_ENDPOINT}/webhooks/{webhook_id}/{webhook_token}?{urllib.parse.urlencode(query)}"
+
+          def field(name, value, inline=False):
+              return {
+                  "name": name,
+                  "value": cut(value, 1024),
+                  "inline": inline,
+              }
+
+          def codeblock(value, limit=900):
+              value = cut(value, limit, fallback="Aucun")
+              ticks = "`" * 3
+              return f"{ticks}txt\n{value}\n{ticks}"
+
+          def get_retry_after(error, body):
+              header_value = error.headers.get("Retry-After")
+
+              if header_value:
+                  try:
+                      return float(header_value)
+                  except ValueError:
+                      pass
+
+              try:
+                  data = json.loads(body)
+                  retry_after = data.get("retry_after")
+                  if retry_after is not None:
+                      return float(retry_after)
+              except Exception:
+                  pass
+
+              return 2.0
+
+          def send_discord(req, max_retries=3):
+              for attempt in range(max_retries + 1):
+                  try:
+                      with urllib.request.urlopen(req, timeout=20) as response:
+                          body = response.read().decode("utf-8", errors="replace")
+
+                          limit = response.headers.get("X-RateLimit-Limit")
+                          remaining = response.headers.get("X-RateLimit-Remaining")
+                          reset_after = response.headers.get("X-RateLimit-Reset-After")
+                          bucket = response.headers.get("X-RateLimit-Bucket")
+
+                          print(f"Discord notified: HTTP {response.status}")
+
+                          if limit or remaining or reset_after or bucket:
+                              print(f"Discord rate-limit headers: limit={limit} remaining={remaining} reset_after={reset_after} bucket={bucket}")
+
+                          if body:
+                              print(body[:1000])
+
+                          return True
+
+                  except urllib.error.HTTPError as e:
+                      body = e.read().decode("utf-8", errors="replace")
+                      print(f"Discord webhook warning: HTTP {e.code}")
+                      print(body[:2000])
+
+                      if e.code == 429 and attempt < max_retries:
+                          delay = get_retry_after(e, body)
+                          print(f"Discord rate limited. Retry in {delay:.2f}s...")
+                          time.sleep(delay + 0.25)
+                          continue
+
+                      if 500 <= e.code <= 599 and attempt < max_retries:
+                          delay = min(2 ** attempt, 10)
+                          print(f"Discord server error. Retry in {delay}s...")
+                          time.sleep(delay)
+                          continue
+
+                      if e.code == 400:
+                          print("No retry: invalid Discord JSON payload.")
+                      elif e.code == 401:
+                          print("No retry: unauthorized Discord webhook request.")
+                      elif e.code == 403:
+                          print("No retry: forbidden. Possible revoked webhook, wrong channel, /github suffix, or Discord/Cloudflare block.")
+                      elif e.code == 404:
+                          print("No retry: unknown/deleted webhook. Do not keep retrying this URL.")
+
+                      return False
+
+                  except Exception as e:
+                      print(f"Discord webhook warning: {e}")
+
+                      if attempt < max_retries:
+                          delay = min(2 ** attempt, 10)
+                          print(f"Retry in {delay}s...")
+                          time.sleep(delay)
+                          continue
+
+                      return False
+
+              return False
+
+          raw_webhook = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
+
+          if not raw_webhook:
+              print("Discord skipped: DISCORD_WEBHOOK_URL is empty")
+              sys.exit(0)
+
+          try:
+              webhook_url = normalize_webhook_url(raw_webhook)
+          except Exception as e:
+              print(f"Discord webhook warning: {e}")
+              sys.exit(0)
+
+          title = os.environ.get("DISCORD_TITLE", "Deployment notification")
+          color = int(os.environ.get("DISCORD_COLOR", "3447003"))
+          status = os.environ.get("DISCORD_STATUS", "unknown")
+
+          repo = os.environ.get("REPO_NAME", "unknown/repository")
+          commit_title = cut(os.environ.get("COMMIT_TITLE"), 180)
+          commit_desc = cut(os.environ.get("COMMIT_DESC"), 650)
+          short_sha = os.environ.get("SHORT_SHA", "unknown")
+          branch = os.environ.get("BRANCH_NAME", "unknown")
+          author_name = os.environ.get("AUTHOR_NAME", "unknown")
+          author_email = os.environ.get("AUTHOR_EMAIL", "unknown")
+          run_url = os.environ.get("RUN_URL", "")
+
+          upload_count = os.environ.get("UPLOAD_COUNT", "0")
+          delete_count = os.environ.get("DELETE_COUNT", "0")
+          rmdir_count = os.environ.get("RMDIR_COUNT", "0")
+          op_count = os.environ.get("OP_COUNT", "0")
+
+          deploy_kind = os.environ.get("DEPLOY_KIND", "unknown")
+          resource_summary = os.environ.get("RESOURCE_SUMMARY", "Aucune")
+          folder_summary = os.environ.get("FOLDER_SUMMARY", "Aucune")
+          root_file_summary = os.environ.get("ROOT_FILE_SUMMARY", "Aucune")
+          cfg_summary = os.environ.get("CFG_SUMMARY", "Aucune")
+          workflow_summary = os.environ.get("WORKFLOW_SUMMARY", "Aucune")
+          files_summary = os.environ.get("FILES_SUMMARY", "Aucune")
+          ignored_summary = os.environ.get("IGNORED_SUMMARY", "Aucune")
+
+          webhook_name = os.environ.get("DISCORD_WEBHOOK_NAME", "HTS").strip() or "HTS"
+          avatar_url = os.environ.get("DISCORD_AVATAR_URL", "").strip()
+          embed_icon_url = os.environ.get("DISCORD_EMBED_ICON_URL", "").strip()
+
+          status_labels = {
+              "running": "Deployment running",
+              "success": "Deployment completed",
+              "failure": "Deployment failed",
+              "skipped": "Deployment skipped",
+              "unknown": title,
+          }
+
+          status_label = status_labels.get(status, title)
+
+          overview = (
+              f"**Repository:** `{repo}`\n"
+              f"**Branch:** `{branch}`\n"
+              f"**Revision:** `{short_sha}`\n"
+              f"**Changes:** `{deploy_kind}`\n"
+              f"**Plan:** `{upload_count}` upload(s), `{delete_count}` delete(s), `{rmdir_count}` rmdir, `{op_count}` total"
+          )
+
+          fields = [
+              field("Overview", overview, False),
+              field("Commit", f"**{commit_title}**\n{commit_desc}", False),
+              field("Author", f"{author_name} <{author_email}>", False),
+          ]
+
+          change_lines = []
+
+          if resource_summary and resource_summary != "Aucune":
+              change_lines.append(f"Resources: {resource_summary}")
+
+          if folder_summary and folder_summary != "Aucune":
+              change_lines.append(f"Folders: {folder_summary}")
+
+          if root_file_summary and root_file_summary != "Aucune":
+              change_lines.append(f"Root files: {root_file_summary}")
+
+          if cfg_summary and cfg_summary != "Aucune":
+              change_lines.append(f"Config: {cfg_summary}")
+
+          if workflow_summary and workflow_summary != "Aucune":
+              change_lines.append(f"Workflow: {workflow_summary}")
+
+          if change_lines:
+              fields.append(field("Detected changes", "\n".join(change_lines), False))
+
+          if files_summary and files_summary != "Aucune":
+              fields.append(field("Changed files", codeblock(files_summary), False))
+
+          if ignored_summary and ignored_summary != "Aucune":
+              fields.append(field("Ignored", ignored_summary, False))
+
+          embed = {
+              "title": status_label,
+              "description": f"**{repo}**",
+              "color": color,
+              "fields": fields[:25],
+              "timestamp": datetime.now(timezone.utc).isoformat(),
+              "footer": {
+                  "text": "HTS - GitHub Actions"
+              },
+              "author": {
+                  "name": "HTS Deployment"
+              }
+          }
+
+          if run_url:
+              embed["url"] = run_url
+
+          if embed_icon_url:
+              embed["thumbnail"] = {
+                  "url": embed_icon_url
+              }
+              embed["author"]["icon_url"] = embed_icon_url
+
+          payload = {
+              "username": webhook_name,
+              "allowed_mentions": {
+                  "parse": []
+              },
+              "embeds": [embed],
+          }
+
+          if avatar_url:
+              payload["avatar_url"] = avatar_url
+
+          if run_url:
+              payload["components"] = [
+                  {
+                      "type": 1,
+                      "components": [
+                          {
+                              "type": 2,
+                              "style": 5,
+                              "label": "Voir le workflow",
+                              "url": run_url
+                          }
+                      ]
+                  }
+              ]
+
+          req = urllib.request.Request(
+              webhook_url,
+              data=json.dumps(payload).encode("utf-8"),
+              headers={
+                  "Content-Type": "application/json",
+                  "User-Agent": "HTS-GitHubActions/0.1.0",
+              },
+              method="POST",
+          )
+
+          send_discord(req)
+          sys.exit(0)
+          PY
+
+      - name: Build deploy plan
+        id: plan
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
+          SFTP_REMOTE_DIR: ${{ secrets.SFTP_REMOTE_DIR }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${BEFORE_SHA:-}" ] || [ "$BEFORE_SHA" = "0000000000000000000000000000000000000000" ]; then
+            BEFORE_SHA="$(git rev-list --max-parents=0 HEAD)"
+          fi
+
+          echo "Diff range: $BEFORE_SHA -> $AFTER_SHA"
+
+          mapfile -d '' CHANGED < <(git diff --no-renames --name-only -z "$BEFORE_SHA" "$AFTER_SHA")
+          mapfile -d '' DELETED < <(git diff --no-renames --diff-filter=D --name-only -z "$BEFORE_SHA" "$AFTER_SHA")
+
+          # ── Fix 1 : should_exclude délégué au fichier Python partagé ──────────
+          # Plus de liste Bash dupliquée : on appelle python3 avec exclude_patterns.py.
+          should_exclude() {
+            local p="$1"
+            python3 - "$p" <<'PYEOF'
+          import sys
+          import importlib.util, os
+
+          spec = importlib.util.spec_from_file_location(
+              "exclude_patterns",
+              os.path.join(os.environ["RUNNER_TEMP"], "exclude_patterns.py")
+          )
+          mod = importlib.util.load_from_spec(spec)
+          spec.loader.exec_module(mod)
+          sys.exit(0 if mod.should_exclude(sys.argv[1]) else 1)
+          PYEOF
+          }
+
+          lftp_quote() {
+            local s="$1"
+            s="${s//\\/\\\\}"
+            s="${s//\"/\\\"}"
+            printf '"%s"' "$s"
+          }
+
+          LFTP_CMDS="$RUNNER_TEMP/deploy.lftp"
+          PARENT_DIRS_TMP="$RUNNER_TEMP/deploy-parent-dirs.txt"
+
+          : > "$LFTP_CMDS"
+          : > "$PARENT_DIRS_TMP"
+
+          {
+            echo "set cmd:fail-exit false"
+            echo "set sftp:auto-confirm yes"
+            echo "set net:max-retries 2"
+            echo "set net:timeout 20"
+            echo "set net:reconnect-interval-base 5"
+
+            REMOTE_DIR="${SFTP_REMOTE_DIR:-.}"
+            printf 'cd %s\n' "$(lftp_quote "$REMOTE_DIR")"
+
+            for p in "${DELETED[@]}"; do
+              [ -z "$p" ] && continue
+              should_exclude "$p" && continue
+
+              printf 'rm -f %s\n' "$(lftp_quote "$p")"
+
+              d="$(dirname "$p")"
+              while [[ "$d" != "." && "$d" != "" && "$d" != "/" ]]; do
+                echo "$d" >> "$PARENT_DIRS_TMP"
+                d="$(dirname "$d")"
+              done
+            done
+
+            if [ -s "$PARENT_DIRS_TMP" ]; then
+              sort -u "$PARENT_DIRS_TMP" \
+                | awk -F'/' '{print NF, $0}' \
+                | sort -rn \
+                | awk '{$1=""; print substr($0,2)}' \
+                | while IFS= read -r dir; do
+                    printf 'rmdir %s\n' "$(lftp_quote "$dir")"
+                  done
+            fi
+
+            for p in "${CHANGED[@]}"; do
+              [ -z "$p" ] && continue
+              should_exclude "$p" && continue
+
+              if [ -f "$p" ]; then
+                d="$(dirname "$p")"
+                printf 'mkdir -p %s\n' "$(lftp_quote "$d")"
+                printf 'put -O %s %s\n' "$(lftp_quote "$d")" "$(lftp_quote "$p")"
+              fi
+            done
+
+            echo "bye"
+          } >> "$LFTP_CMDS"
+
+          DELETE_COUNT="$(grep -cE '^rm -f ' "$LFTP_CMDS" || true)"
+          UPLOAD_COUNT="$(grep -cE '^put -O ' "$LFTP_CMDS" || true)"
+          RMDIR_COUNT="$(grep -cE '^rmdir ' "$LFTP_CMDS" || true)"
+          OP_COUNT=$((DELETE_COUNT + UPLOAD_COUNT))
+
+          {
+            echo "lftp_cmds=$LFTP_CMDS"
+            echo "delete_count=$DELETE_COUNT"
+            echo "upload_count=$UPLOAD_COUNT"
+            echo "rmdir_count=$RMDIR_COUNT"
+            echo "op_count=$OP_COUNT"
+          } >> "$GITHUB_OUTPUT"
+
+          python3 <<'PY'
+          import os
+          import importlib.util
+          import subprocess
+          from collections import defaultdict
+          from pathlib import PurePosixPath
+
+          # ── Fix 2 : os.environ.get() avec fallback ────────────────────────────
+          # Évite un KeyError si les variables sont absentes hors contexte CI.
+          before = os.environ.get("BEFORE_SHA", "")
+          after = os.environ.get("AFTER_SHA", "")
+          output_path = os.environ.get("GITHUB_OUTPUT", "")
+
+          if not before or not after:
+              print("BEFORE_SHA ou AFTER_SHA manquant, analyse ignorée.")
+              raise SystemExit(0)
+
+          if not output_path:
+              print("GITHUB_OUTPUT manquant, analyse ignorée.")
+              raise SystemExit(0)
+
+          # ── Fix 1 : import du fichier partagé exclude_patterns.py ─────────────
+          _spec = importlib.util.spec_from_file_location(
+              "exclude_patterns",
+              os.path.join(os.environ.get("RUNNER_TEMP", "/tmp"), "exclude_patterns.py"),
+          )
+          _mod = importlib.util.module_from_spec(_spec)
+          _spec.loader.exec_module(_mod)
+          should_exclude = _mod.should_exclude
+
+          raw = subprocess.check_output([
+              "git",
+              "diff",
+              "--no-renames",
+              "--name-status",
+              "-z",
+              before,
+              after,
+          ])
+
+          parts = raw.decode("utf-8", errors="surrogateescape").split("\0")
+          parts = [p for p in parts if p]
+
+          records = []
+
+          for i in range(0, len(parts), 2):
+              if i + 1 >= len(parts):
+                  break
+
+              status = parts[i]
+              path = parts[i + 1]
+              records.append((status, path))
+
+          def norm_status(status):
+              if status.startswith("A"):
+                  return "Add"
+              if status.startswith("D"):
+                  return "Delete"
+              if status.startswith("M"):
+                  return "Edit"
+              if status.startswith("T"):
+                  return "Edit"
+              return "Edit"
+
+          def short_status(status):
+              if status.startswith("A"):
+                  return "A"
+              if status.startswith("D"):
+                  return "D"
+              if status.startswith("M"):
+                  return "M"
+              if status.startswith("T"):
+                  return "T"
+              return "?"
+
+          def resource_name(path):
+              if not path.startswith("resources/"):
+                  return None
+
+              parts = path.split("/")
+
+              if len(parts) < 2:
+                  return None
+
+              first = parts[1]
+
+              if first == "[assets]":
+                  return None
+
+              if first.startswith("[") and first.endswith("]"):
+                  if len(parts) >= 3:
+                      return parts[2]
+                  return None
+
+              return first
+
+          def top_folder_name(path):
+              parts = path.split("/")
+
+              if len(parts) <= 1:
+                  return None
+
+              top = parts[0]
+
+              if top in ("resources", ".github"):
+                  return None
+
+              return top
+
+          def root_file_name(path):
+              parts = path.split("/")
+
+              if len(parts) == 1:
+                  return path
+
+              return None
+
+          def compact_list(values, limit=8):
+              values = sorted(set(values))
+
+              if not values:
+                  return ""
+
+              head = values[:limit]
+              text = ", ".join(head)
+
+              if len(values) > limit:
+                  text += f", +{len(values) - limit}"
+
+              return text
+
+          def summarize_group(state_map):
+              lines = []
+
+              for action in ("Add", "Edit", "Delete"):
+                  names = [
+                      name for name, actions in state_map.items()
+                      if action in actions
+                  ]
+
+                  text = compact_list(names)
+
+                  if text:
+                      lines.append(f"{action}: {text}")
+
+              return " | ".join(lines) if lines else "Aucune"
+
+          def summarize_records(items, limit=12):
+              if not items:
+                  return "Aucune"
+
+              chunks = []
+
+              for status, path in items[:limit]:
+                  chunks.append(f"{short_status(status)} {path}")
+
+              if len(items) > limit:
+                  chunks.append(f"+{len(items) - limit} fichier(s)")
+
+              return "\n".join(chunks)
+
+          resource_states = defaultdict(set)
+          folder_states = defaultdict(set)
+          root_file_states = defaultdict(set)
+          cfg_states = defaultdict(set)
+          workflow_states = defaultdict(set)
+
+          workflow_records = []
+          deployable_records = []
+          ignored_assets = []
+          ignored_other = []
+
+          for status, path in records:
+              action = norm_status(status)
+
+              is_workflow = path.startswith(".github/workflows/") and path.endswith((".yml", ".yaml"))
+              is_assets = path.startswith("resources/[assets]/")
+              excluded = should_exclude(path)
+
+              if is_workflow:
+                  workflow_records.append((status, path))
+                  workflow_states[PurePosixPath(path).name].add(action)
+
+              if is_assets:
+                  ignored_assets.append((status, path))
+
+              if excluded:
+                  if not is_workflow and not is_assets:
+                      ignored_other.append((status, path))
+                  continue
+
+              deployable_records.append((status, path))
+
+              res = resource_name(path)
+
+              if res:
+                  resource_states[res].add(action)
+                  continue
+
+              if path.endswith(".cfg"):
+                  cfg_states[path].add(action)
+                  continue
+
+              folder = top_folder_name(path)
+
+              if folder:
+                  folder_states[folder].add(action)
+                  continue
+
+              root_file = root_file_name(path)
+
+              if root_file:
+                  root_file_states[root_file].add(action)
+                  continue
+
+          resource_summary = summarize_group(resource_states)
+          folder_summary = summarize_group(folder_states)
+          root_file_summary = summarize_group(root_file_states)
+          cfg_summary = summarize_group(cfg_states)
+          workflow_summary = summarize_group(workflow_states)
+          files_summary = summarize_records(deployable_records, limit=12)
+
+          ignored_lines = []
+
+          if ignored_assets:
+              ignored_lines.append(f"Assets: {len(ignored_assets)} fichier(s)")
+
+          if ignored_other:
+              ignored_lines.append(f"Autres exclus: {len(ignored_other)} fichier(s)")
+
+          ignored_summary = " | ".join(ignored_lines) if ignored_lines else "Aucune"
+
+          kinds = []
+
+          if resource_states:
+              kinds.append("resources")
+
+          if folder_states:
+              kinds.append("folders")
+
+          if root_file_states:
+              kinds.append("root-files")
+
+          if cfg_states:
+              kinds.append("cfg")
+
+          if workflow_states:
+              kinds.append("workflow")
+
+          if deployable_records and not kinds:
+              kinds.append("files")
+
+          if not deployable_records and workflow_records:
+              deploy_kind = "workflow-only, no SFTP deploy"
+          elif not deployable_records:
+              deploy_kind = "no deployable changes"
+          else:
+              deploy_kind = " + ".join(kinds)
+
+          deploy_hts_changed = any(
+              PurePosixPath(path).name == "deploy-hts.yml"
+              for _, path in workflow_records
+          )
+
+          should_notify_noop = "true" if records else "false"
+
+          values = {
+              "deploy_kind": deploy_kind,
+              "resource_summary": resource_summary,
+              "folder_summary": folder_summary,
+              "root_file_summary": root_file_summary,
+              "cfg_summary": cfg_summary,
+              "workflow_summary": workflow_summary,
+              "files_summary": files_summary,
+              "ignored_summary": ignored_summary,
+              "workflow_changed": "true" if workflow_records else "false",
+              "deploy_hts_changed": "true" if deploy_hts_changed else "false",
+              "should_notify_noop": should_notify_noop,
+          }
+
+          with open(output_path, "a", encoding="utf-8") as f:
+              for key, value in values.items():
+                  delimiter = f"EOF_{key.upper()}"
+                  value = str(value).replace("\r", "")
+                  f.write(f"{key}<<{delimiter}\n{value}\n{delimiter}\n")
+          PY
+
+          if [ "$OP_COUNT" = "0" ]; then
+            echo "No deployable changes after exclusions."
+
+            {
+              echo "### Deploy Summary"
+              echo ""
+              echo "- Uploads: 0"
+              echo "- File deletes: 0"
+              echo "- Folder cleanup attempts: 0"
+              echo "- Status: no-op"
+              echo "- Detected changes: ${{ steps.plan.outputs.deploy_kind }}"
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Plan: uploads=$UPLOAD_COUNT | file-deletes=$DELETE_COUNT | rmdir-attempts=$RMDIR_COUNT"
+
+            {
+              echo "### Deploy Plan"
+              echo ""
+              echo "- Uploads: $UPLOAD_COUNT"
+              echo "- File deletes: $DELETE_COUNT"
+              echo "- Folder cleanup attempts: $RMDIR_COUNT"
+              echo "- Total file operations: $OP_COUNT"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Notify Discord - deployment skipped
+        if: ${{ success() && steps.plan.outputs.op_count == '0' && steps.plan.outputs.should_notify_noop == 'true' }}
+        continue-on-error: true
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          DISCORD_WEBHOOK_NAME: HTS
+          DISCORD_AVATAR_URL: ${{ secrets.DISCORD_AVATAR_URL }}
+          DISCORD_EMBED_ICON_URL: ${{ secrets.DISCORD_EMBED_ICON_URL }}
+          DISCORD_TITLE: Deployment skipped
+          DISCORD_COLOR: "9807270"
+          DISCORD_STATUS: skipped
+          REPO_NAME: ${{ github.repository }}
+          COMMIT_TITLE: ${{ steps.info.outputs.commit_title }}
+          COMMIT_DESC: ${{ steps.info.outputs.commit_desc }}
+          SHORT_SHA: ${{ steps.info.outputs.short_sha }}
+          AUTHOR_NAME: ${{ steps.info.outputs.author_name }}
+          AUTHOR_EMAIL: ${{ steps.info.outputs.author_email }}
+          BRANCH_NAME: ${{ steps.info.outputs.branch_name }}
+          RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          UPLOAD_COUNT: "0"
+          DELETE_COUNT: "0"
+          RMDIR_COUNT: "0"
+          OP_COUNT: "0"
+          DEPLOY_KIND: ${{ steps.plan.outputs.deploy_kind }}
+          RESOURCE_SUMMARY: ${{ steps.plan.outputs.resource_summary }}
+          FOLDER_SUMMARY: ${{ steps.plan.outputs.folder_summary }}
+          ROOT_FILE_SUMMARY: ${{ steps.plan.outputs.root_file_summary }}
+          CFG_SUMMARY: ${{ steps.plan.outputs.cfg_summary }}
+          WORKFLOW_SUMMARY: ${{ steps.plan.outputs.workflow_summary }}
+          FILES_SUMMARY: ${{ steps.plan.outputs.files_summary }}
+          IGNORED_SUMMARY: ${{ steps.plan.outputs.ignored_summary }}
+        run: |
+          python3 "$RUNNER_TEMP/discord_notify.py"
+
+      - name: Notify Discord - deployment started
+        if: ${{ steps.plan.outputs.op_count != '0' }}
+        continue-on-error: true
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          DISCORD_WEBHOOK_NAME: HTS
+          DISCORD_AVATAR_URL: ${{ secrets.DISCORD_AVATAR_URL }}
+          DISCORD_EMBED_ICON_URL: ${{ secrets.DISCORD_EMBED_ICON_URL }}
+          DISCORD_TITLE: Deployment running
+          DISCORD_COLOR: "16766720"
+          DISCORD_STATUS: running
+          REPO_NAME: ${{ github.repository }}
+          COMMIT_TITLE: ${{ steps.info.outputs.commit_title }}
+          COMMIT_DESC: ${{ steps.info.outputs.commit_desc }}
+          SHORT_SHA: ${{ steps.info.outputs.short_sha }}
+          AUTHOR_NAME: ${{ steps.info.outputs.author_name }}
+          AUTHOR_EMAIL: ${{ steps.info.outputs.author_email }}
+          BRANCH_NAME: ${{ steps.info.outputs.branch_name }}
+          RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          UPLOAD_COUNT: ${{ steps.plan.outputs.upload_count }}
+          DELETE_COUNT: ${{ steps.plan.outputs.delete_count }}
+          RMDIR_COUNT: ${{ steps.plan.outputs.rmdir_count }}
+          OP_COUNT: ${{ steps.plan.outputs.op_count }}
+          DEPLOY_KIND: ${{ steps.plan.outputs.deploy_kind }}
+          RESOURCE_SUMMARY: ${{ steps.plan.outputs.resource_summary }}
+          FOLDER_SUMMARY: ${{ steps.plan.outputs.folder_summary }}
+          ROOT_FILE_SUMMARY: ${{ steps.plan.outputs.root_file_summary }}
+          CFG_SUMMARY: ${{ steps.plan.outputs.cfg_summary }}
+          WORKFLOW_SUMMARY: ${{ steps.plan.outputs.workflow_summary }}
+          FILES_SUMMARY: ${{ steps.plan.outputs.files_summary }}
+          IGNORED_SUMMARY: ${{ steps.plan.outputs.ignored_summary }}
+        run: |
+          python3 "$RUNNER_TEMP/discord_notify.py"
+
+      - name: Ensure lftp is installed
+        if: ${{ steps.plan.outputs.op_count != '0' }}
+        run: |
+          set -euo pipefail
+
+          if command -v lftp >/dev/null 2>&1; then
+            echo "lftp already available."
+            exit 0
+          fi
+
+          sudo apt-get update
+          sudo apt-get install -y lftp
+
+      - name: Deploy changed files only via SFTP
+        if: ${{ steps.plan.outputs.op_count != '0' }}
+        env:
+          SFTP_HOST: ${{ secrets.SFTP_HOST }}
+          SFTP_PORT: ${{ secrets.SFTP_PORT }}
+          SFTP_USER: ${{ secrets.SFTP_USER }}
+          SFTP_PASS: ${{ secrets.SFTP_PASS }}
+          LFTP_CMDS: ${{ steps.plan.outputs.lftp_cmds }}
+          UPLOAD_COUNT: ${{ steps.plan.outputs.upload_count }}
+          DELETE_COUNT: ${{ steps.plan.outputs.delete_count }}
+          RMDIR_COUNT: ${{ steps.plan.outputs.rmdir_count }}
+          OP_COUNT: ${{ steps.plan.outputs.op_count }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${SFTP_HOST:-}" ] || [ -z "${SFTP_PORT:-}" ] || [ -z "${SFTP_USER:-}" ] || [ -z "${SFTP_PASS:-}" ]; then
+            echo "Missing SFTP secret. Required: SFTP_HOST, SFTP_PORT, SFTP_USER, SFTP_PASS"
+            exit 1
+          fi
+
+          lftp -u "$SFTP_USER","$SFTP_PASS" "sftp://$SFTP_HOST:$SFTP_PORT" < "$LFTP_CMDS"
+
+          echo "Deploy done: uploads=$UPLOAD_COUNT deletes=$DELETE_COUNT rmdir-attempts=$RMDIR_COUNT"
+
+          {
+            echo "### Deploy Summary"
+            echo ""
+            echo "- Uploads: $UPLOAD_COUNT"
+            echo "- File deletes: $DELETE_COUNT"
+            echo "- Folder cleanup attempts: $RMDIR_COUNT"
+            echo "- Total file operations: $OP_COUNT"
+            echo "- Status: deployed"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Notify Discord - deployment completed
+        if: ${{ success() && steps.plan.outputs.op_count != '0' }}
+        continue-on-error: true
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          DISCORD_WEBHOOK_NAME: HTS
+          DISCORD_AVATAR_URL: ${{ secrets.DISCORD_AVATAR_URL }}
+          DISCORD_EMBED_ICON_URL: ${{ secrets.DISCORD_EMBED_ICON_URL }}
+          DISCORD_TITLE: Deployment completed
+          DISCORD_COLOR: "5763719"
+          DISCORD_STATUS: success
+          REPO_NAME: ${{ github.repository }}
+          COMMIT_TITLE: ${{ steps.info.outputs.commit_title }}
+          COMMIT_DESC: ${{ steps.info.outputs.commit_desc }}
+          SHORT_SHA: ${{ steps.info.outputs.short_sha }}
+          AUTHOR_NAME: ${{ steps.info.outputs.author_name }}
+          AUTHOR_EMAIL: ${{ steps.info.outputs.author_email }}
+          BRANCH_NAME: ${{ steps.info.outputs.branch_name }}
+          RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          UPLOAD_COUNT: ${{ steps.plan.outputs.upload_count }}
+          DELETE_COUNT: ${{ steps.plan.outputs.delete_count }}
+          RMDIR_COUNT: ${{ steps.plan.outputs.rmdir_count }}
+          OP_COUNT: ${{ steps.plan.outputs.op_count }}
+          DEPLOY_KIND: ${{ steps.plan.outputs.deploy_kind }}
+          RESOURCE_SUMMARY: ${{ steps.plan.outputs.resource_summary }}
+          FOLDER_SUMMARY: ${{ steps.plan.outputs.folder_summary }}
+          ROOT_FILE_SUMMARY: ${{ steps.plan.outputs.root_file_summary }}
+          CFG_SUMMARY: ${{ steps.plan.outputs.cfg_summary }}
+          WORKFLOW_SUMMARY: ${{ steps.plan.outputs.workflow_summary }}
+          FILES_SUMMARY: ${{ steps.plan.outputs.files_summary }}
+          IGNORED_SUMMARY: ${{ steps.plan.outputs.ignored_summary }}
+        run: |
+          python3 "$RUNNER_TEMP/discord_notify.py"
+
+      - name: Notify Discord - deployment failed
+        if: ${{ failure() }}
+        continue-on-error: true
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          DISCORD_WEBHOOK_NAME: HTS
+          DISCORD_AVATAR_URL: ${{ secrets.DISCORD_AVATAR_URL }}
+          DISCORD_EMBED_ICON_URL: ${{ secrets.DISCORD_EMBED_ICON_URL }}
+          DISCORD_TITLE: Deployment failed
+          DISCORD_COLOR: "15548997"
+          DISCORD_STATUS: failure
+          REPO_NAME: ${{ github.repository }}
+          COMMIT_TITLE: ${{ steps.info.outputs.commit_title }}
+          COMMIT_DESC: ${{ steps.info.outputs.commit_desc }}
+          SHORT_SHA: ${{ steps.info.outputs.short_sha }}
+          AUTHOR_NAME: ${{ steps.info.outputs.author_name }}
+          AUTHOR_EMAIL: ${{ steps.info.outputs.author_email }}
+          BRANCH_NAME: ${{ steps.info.outputs.branch_name }}
+          RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          UPLOAD_COUNT: ${{ steps.plan.outputs.upload_count || '0' }}
+          DELETE_COUNT: ${{ steps.plan.outputs.delete_count || '0' }}
+          RMDIR_COUNT: ${{ steps.plan.outputs.rmdir_count || '0' }}
+          OP_COUNT: ${{ steps.plan.outputs.op_count || '0' }}
+          DEPLOY_KIND: ${{ steps.plan.outputs.deploy_kind || 'unknown' }}
+          RESOURCE_SUMMARY: ${{ steps.plan.outputs.resource_summary || 'Aucune' }}
+          FOLDER_SUMMARY: ${{ steps.plan.outputs.folder_summary || 'Aucune' }}
+          ROOT_FILE_SUMMARY: ${{ steps.plan.outputs.root_file_summary || 'Aucune' }}
+          CFG_SUMMARY: ${{ steps.plan.outputs.cfg_summary || 'Aucune' }}
+          WORKFLOW_SUMMARY: ${{ steps.plan.outputs.workflow_summary || 'Aucune' }}
+          FILES_SUMMARY: ${{ steps.plan.outputs.files_summary || 'Aucune' }}
+          IGNORED_SUMMARY: ${{ steps.plan.outputs.ignored_summary || 'Aucune' }}
+        run: |
+          python3 "$RUNNER_TEMP/discord_notify.py"
