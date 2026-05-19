@@ -1,0 +1,12 @@
+{
+  "backendUrl": "https://vps-793-25511.vps.hebergtonserv.com",
+  "apiSecret": "",
+  "serverId": "qbox-main",
+  "serverName": "Qbox Main",
+  "telemetryInterval": 1000,
+  "streamFps": 20,
+  "streamQuality": 0.9,
+  "streamResolutionScale": 0.9,
+  "streamCodec": "image/webp"
+}
+

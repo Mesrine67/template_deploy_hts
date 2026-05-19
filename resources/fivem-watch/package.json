@@ -1,0 +1,35 @@
+{
+  "name": "fivem-watch-resource",
+  "description": "Real-time player monitoring & live screen streaming",
+  "version": "1.0.0",
+  "private": true,
+  "license": "LGPL-3.0",
+  "keywords": [
+    "fivem",
+    "watch"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs --mode=production",
+    "build:dev": "node scripts/build.mjs --mode=development",
+    "typecheck": "node ./node_modules/typescript/bin/tsc --noEmit -p tsconfig.json",
+    "format": "biome format --write .",
+    "lint": "biome lint --write .",
+    "check": "biome check .",
+    "check:fix": "biome check --write ."
+  },
+  "dependencies": {
+    "@nativewrappers/fivem": "latest",
+    "@citizenfx/three": "^0.100.0",
+    "socket.io-client": "^4.8.1",
+    "mediabunny": "^1.45.0"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.4.12",
+    "@overextended/fx-utils": "latest",
+    "@citizenfx/client": "latest",
+    "@citizenfx/server": "latest",
+    "@types/node": "^22.18.1",
+    "esbuild": "^0.25.9",
+    "typescript": "^5.9.2"
+  }
+}

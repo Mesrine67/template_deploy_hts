@@ -1,0 +1,15 @@
+resources/\[assets\]/
+.env
+*.env
+.vscode/
+.idea/
+logs/
+cache/
+backups/
+db/
+alpine/
+*.log
+*.tar.gz
+archive-*.tar.gz
+node_modules/
+txData/
